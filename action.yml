@@ -1,0 +1,76 @@
+# ================================
+# Name: 'a-cards'/action.yml
+# Source: https://github.com/a-mcorp/a-cards
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Year: 2026
+# ================================
+
+name: A-Cards
+description: Fetches public GitHub statistics and renders the profile dashboard as SVGs.
+
+inputs:
+  runtime_theme:
+    description: Name of the theme to render, as listed in the action's 'themes/dashboard_themes.json' ('dune').
+    required: true
+  cards_token:
+    description: Token for GitHub's GraphQL API (public data).
+    required: true
+  cards_layout:
+    description: Path to the layout file (user, owners, time zone, tiles).
+    required: true
+  cards_staging_directory:
+    description: Directory for the data file and the generated SVGs.
+    required: true
+  cards_branch:
+    description: Branch the data file and the SVGs are published to; it is replaced on every change, so it must hold nothing else.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - id: pythonDataFetch
+      name: "Python: Fetch data"
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.cards_token }}
+        CARDS_LAYOUT: ${{ inputs.cards_layout }}
+        CARDS_STAGING_DIRECTORY: ${{ inputs.cards_staging_directory }}
+      run: python3 -I "$GITHUB_ACTION_PATH/src/dashboard_data_fetch.py" --layout "$CARDS_LAYOUT" --output "$CARDS_STAGING_DIRECTORY/data.json"
+    - id: pythonDashboardRender
+      name: "Python: Render dashboard"
+      shell: bash
+      env:
+        CARDS_LAYOUT: ${{ inputs.cards_layout }}
+        RUNTIME_THEME: ${{ inputs.runtime_theme }}
+        CARDS_STAGING_DIRECTORY: ${{ inputs.cards_staging_directory }}
+      run: python3 -I "$GITHUB_ACTION_PATH/src/dashboard_generate.py" --layout "$CARDS_LAYOUT" --data "$CARDS_STAGING_DIRECTORY/data.json" --themes "$GITHUB_ACTION_PATH/themes/dashboard_themes.json" --theme "$RUNTIME_THEME" --output "$CARDS_STAGING_DIRECTORY"
+    - id: gitCardsPublish
+      name: "Git: Publish cards"
+      # Inside containers steps default to 'sh', which lacks 'pipefail'; the image ships bash.
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.cards_token }}
+        REPOSITORY: ${{ github.repository }}
+        CARDS_STAGING_DIRECTORY: ${{ inputs.cards_staging_directory }}
+        CARDS_BRANCH: ${{ inputs.cards_branch }}
+      run: |
+        set -euo pipefail
+        # The workspace belongs to a different user from the container's, so git must be told to trust it.
+        git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        # The published files are compared in a temporary folder, so the caller's workspace stays clean.
+        previous="$(mktemp -d)"
+        if git fetch --depth=1 origin "$CARDS_BRANCH" 2>/dev/null; then
+          git --work-tree="$previous" checkout FETCH_HEAD -- .
+        fi
+        if diff -rq "$previous" "$CARDS_STAGING_DIRECTORY" >/dev/null; then
+          echo "No changes in the dashboard."
+          exit 0
+        fi
+        # The branch holds one commit only, replaced on every change, so generated files never pile up history.
+        cd "$CARDS_STAGING_DIRECTORY"
+        git init -q -b "$CARDS_BRANCH"
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com" # The GitHub Actions bot
+        git add .
+        git commit -q -m "Dashboard update"
+        git push --force -q "https://x-access-token:${GITHUB_TOKEN}@github.com/${REPOSITORY}.git" "$CARDS_BRANCH" # The "x-access-token" is a fixed name
